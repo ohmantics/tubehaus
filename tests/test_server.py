@@ -244,6 +244,11 @@ class SlowConnection(unittest.TestCase):
                   self.U % ("", "80.0"), self.U % (60000000, "nan"), self.U % (60000000, "-80")):
             self.assertEqual(ts.gv_slow_bps(u), ts.GV_SLOW_BPS, u)
         self.assertEqual(ts.gv_slow_bps(self.U % (-60000000, "-80")), ts.GV_SLOW_BPS)   # two wrongs don't cancel
+        self.assertEqual(ts.gv_slow_bps(self.U % ("9" * 400, "80.0")), ts.GV_SLOW_BPS)  # too big for a float
+        self.assertEqual(ts.gv_slow_bps(self.U % (60000000, "1e-320")), ts.GV_SLOW_BPS)
+
+    def test_4k_stream_is_capped(self):
+        self.assertEqual(ts.gv_slow_bps(self.U % (300000000, "100.0")), ts.GV_SLOW_MAX)   # 3 MB/s: 24 Mbit/s
 
 
 class PipeResume(unittest.TestCase):
@@ -278,6 +283,8 @@ class PipeResume(unittest.TestCase):
             what = test.answers.pop(0)
             if isinstance(what, Exception):
                 raise what
+            if what == "long":                                            # the range's end ignored
+                return Resp(a, 206)
             return Resp(0 if what == 200 else a, what)
         ts.gv_fetch = fetch
 
@@ -285,15 +292,20 @@ class PipeResume(unittest.TestCase):
         for k, v in self.saved.items():
             setattr(ts, k, v)
 
-    def pipe(self):
+    def pipe(self, start=0, code=206, rng="bytes=0-", length=None, url="https://media.example/videoplayback?id=o-X",
+             content_range=True):
         h = object.__new__(ts.H)
         h.path, h.wfile, h.close_connection, h.hd = "/companion/videoplayback", io.BytesIO(), False, {}
         h.send_response = lambda c: None
         h.send_header = lambda k, v: h.hd.__setitem__(k, v)
         h.end_headers = lambda: None
-        req = urllib.request.Request("https://media.example/videoplayback?id=o-X", headers={"Range": "bytes=0-"})
-        first = self.Resp(0, cut=1 << 20)                                 # cut after 1 MB
-        h._pipe_resume(req, first, 206, {"Content-Length": str(len(self.SRC))}, time.time())
+        req = urllib.request.Request(url, headers={"Range": rng})
+        first = self.Resp(start, cut=start + (1 << 20))                   # cut after 1 MB
+        hdrs = {"Content-Length": str(length or len(self.SRC) - start)}
+        if code == 206 and content_range:
+            end = start + int(hdrs["Content-Length"]) - 1
+            hdrs["Content-Range"] = "bytes %d-%d/%d" % (start, end, len(self.SRC))
+        h._pipe_resume(req, first, code, hdrs, time.time())
         return h
 
     def test_resumes_where_it_stopped(self):
@@ -301,6 +313,32 @@ class PipeResume(unittest.TestCase):
         h = self.pipe()
         self.assertEqual(h.wfile.getvalue(), self.SRC)
         self.assertFalse(h.close_connection)
+
+    def test_suffix_range_resumes_from_where_its_answer_started(self):
+        self.answers = [206]
+        h = self.pipe(start=1 << 21, rng="bytes=-%d" % (len(self.SRC) - (1 << 21)))   # the last 2 MB
+        self.assertEqual(h.wfile.getvalue(), self.SRC[1 << 21:])
+        self.assertFalse(h.close_connection)
+
+    def test_whole_file_first_answer_resumes_from_where_it_stopped(self):
+        self.answers = [206]
+        h = self.pipe(code=200, rng="bytes=1000-")                         # the range ignored: the whole file
+        self.assertEqual(h.wfile.getvalue(), self.SRC)
+        self.assertFalse(h.close_connection)
+
+    def test_never_more_than_the_length_promised(self):
+        self.answers = ["long"]
+        h = self.pipe(rng="bytes=0-%d" % ((2 << 20) - 1), length=2 << 20)
+        self.assertEqual(h.wfile.getvalue(), self.SRC[:2 << 20])
+        self.assertFalse(h.close_connection)
+
+    def test_no_resume_without_a_known_start(self):
+        for kw in ({"content_range": False}, {"url": "https://media.example/videoplayback?id=o-X&range=0-4194303"}):
+            self.answers = [206]
+            h = self.pipe(**kw)
+            self.assertEqual(len(h.wfile.getvalue()), 1 << 20, kw)
+            self.assertEqual(self.answers, [206], kw)                     # nothing asked again
+            self.assertTrue(h.close_connection, kw)
 
     def test_whole_file_answer_is_not_sent_on(self):
         self.answers = [200]
